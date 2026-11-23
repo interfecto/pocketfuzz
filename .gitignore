@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.venv/
+# local run output
+findings/
+runs/
+captures/
+*.pcap
+*.pcapng
+# review raw output (keep only decision tables in docs/reviews/)
+docs/reviews/raw/
