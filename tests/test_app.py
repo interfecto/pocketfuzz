@@ -153,5 +153,30 @@ class AppTest(unittest.TestCase):
         self.assertIs(flipctl.showing, screens.plans)
 
 
+class WrapTest(unittest.TestCase):
+    """Lines for Detail text rows, which are 240 px wide and drawn in Busy9px."""
+
+    def test_the_warning_fits(self):
+        # flipctl.wrap() put "...Only test devices" on the first line, 326 px in Busy9px.
+        text = "This may crash or reset 127.0.0.1:54321. Only test devices you own or are authorized to test."
+        lines = app.wrap(text)
+        self.assertEqual(" ".join(lines), text)
+        self.assertTrue(all(app.row_width(line) <= 240 for line in lines))
+        self.assertEqual(lines[0], "This may crash or reset 127.0.0.1:54321.")
+
+    def test_a_word_wider_than_a_row_is_split(self):
+        word = "/home/user/pocketfuzz/sessions/a-capture-with-a-long-name.pcap"
+        lines = app.wrap(word)
+        self.assertGreater(len(lines), 1)
+        self.assertEqual("".join(lines), word)
+        self.assertTrue(all(app.row_width(line) <= 240 for line in lines))
+
+    def test_width(self):
+        self.assertEqual(app.row_width(""), 0)
+        self.assertEqual(app.row_width("Ab"), 8 + 6 - 1)
+        self.assertEqual(app.row_width("é"), app.row_width("?"))  # drawn as ?
+        self.assertEqual(app.wrap(""), [""])
+
+
 if __name__ == "__main__":
     unittest.main()

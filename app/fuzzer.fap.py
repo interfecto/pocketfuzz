@@ -56,6 +56,54 @@ STATS_EVERY = 1.0  # seconds between the engine's stats events, so the screen ke
 REPLAY_WAIT = 10.0  # seconds a replayed finding's target is watched
 SHORT = {"service-died": "Service died", "host-gone": "Host gone", "hang": "Hang"}
 
+# Detail draws a text row in Busy9px, which is wider than the face flipctl.wrap() measures with,
+# so flipctl.wrap() lines can run past the edge. These are Busy9px's advance widths for ASCII
+# 32..126, from flipctl-slint's crates/flipper-ui/src/font/row.rs.
+ROW_ADVANCES = (
+    6, 3, 4, 9, 8, 10, 9, 2, 4, 4, 6, 6, 3, 4, 2, 6,  # space to /
+    7, 5, 7, 7, 7, 7, 7, 7, 7, 7, 2, 3, 5, 6, 5, 6,  # 0 to ?
+    10, 8, 7, 7, 8, 7, 7, 8, 8, 4, 7, 7, 7, 10, 8, 8,  # @ to O
+    7, 8, 7, 7, 8, 8, 8, 10, 8, 8, 7, 3, 6, 3, 6, 6,  # P to _
+    4, 6, 6, 6, 6, 6, 5, 6, 6, 4, 4, 6, 4, 8, 6, 6,  # ` to o
+    6, 6, 5, 6, 5, 6, 6, 10, 6, 6, 6, 4, 2, 4, 8,  # p to ~
+)
+
+
+def advance(char: str) -> int:
+    """Pixels from one glyph to the next in a Detail text row. Other characters draw as `?`."""
+    return ROW_ADVANCES[ord(char if " " <= char <= "~" else "?") - 32]
+
+
+def row_width(text: str) -> int:
+    """Pixels `text` takes in a Detail text row, measured as flipctl measures its fonts: the
+    advances less the spacing column after the last glyph."""
+    return max(0, sum(map(advance, text)) - 1)
+
+
+def wrap(text: str) -> list:
+    """`text` as lines for Detail text rows, broken at spaces. A word wider than a row is split,
+    so the end of a long path or error stays on screen."""
+    width = flipctl.theme("panel_w", 256) - 2 * flipctl.theme("margin_h", 8)
+    lines, line = [], ""
+    for word in text.split():
+        joined = f"{line} {word}" if line else word
+        if row_width(joined) <= width:
+            line = joined
+            continue
+        if line:
+            lines.append(line)
+        while row_width(word) > width:
+            cut, used = 1, advance(word[0]) - 1  # as many glyphs as fit, at least one
+            while used + advance(word[cut]) <= width:
+                used += advance(word[cut])
+                cut += 1
+            lines.append(word[:cut])
+            word = word[cut:]
+        line = word
+    if line:
+        lines.append(line)
+    return lines or [""]
+
 
 class Fuzzer:
     """A campaign, or the replay of one of its findings, and what the screens show of them.
@@ -283,7 +331,7 @@ class Screens:
     def warning_rows(self) -> list:
         target = self.warned[0]
         text = f"This may crash or reset {target}. Only test devices you own or are authorized to test."
-        return [flipctl.text(line) for line in flipctl.wrap(text)]
+        return [flipctl.text(line) for line in wrap(text)]
 
     def warning_key(self, key) -> bool:
         _, then, back = self.warned
@@ -308,7 +356,7 @@ class Screens:
             flipctl.pair("State", fuzzer.state()),
         ]
         if fuzzer.error:
-            rows += [flipctl.text(line, dim=True) for line in flipctl.wrap(fuzzer.error)]
+            rows += [flipctl.text(line, dim=True) for line in wrap(fuzzer.error)]
         return rows
 
     def status_buttons(self) -> list:
@@ -370,7 +418,7 @@ class Screens:
         rows.append(flipctl.pair("Replay", fuzzer.replays.get(finding["number"], "-")))
         error = fuzzer.replay_errors.get(finding["number"])
         if error:
-            rows += [flipctl.text(line, dim=True) for line in flipctl.wrap(error)]
+            rows += [flipctl.text(line, dim=True) for line in wrap(error)]
         return rows
 
     def detail_buttons(self) -> list:
@@ -405,7 +453,7 @@ async def tick(screens: Screens) -> None:
 
 def main() -> None:
     if ENGINE_MISSING:
-        lines = flipctl.wrap(ENGINE_MISSING)
+        lines = wrap(ENGINE_MISSING)
         flipctl.Detail(rows=lambda: [flipctl.text(line) for line in lines], buttons=["Close"]).run()
         return
     screens = Screens(Fuzzer(HOME))

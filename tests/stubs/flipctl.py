@@ -1,13 +1,13 @@
 """A stand-in for the `flipctl` module that FlipCTL's Python runtime carries, so an app can be
 tested off the panel.
 
-It keeps the real module's names and signatures (flipctl-slint `python/flipctl/__init__.py`, branch
-`dev`) for the parts the app uses, and draws nothing: the view on show keeps what it last drew, and
-`press` hands a key to that view the way the panel does.
+It keeps the real module's names and signatures (flipctl-slint
+`apps/python-runtime/flipctl/__init__.py`, branch `dev`) for the parts the app uses, and draws
+nothing: the view on show keeps what it last drew, and `press` hands a key to that view the way
+the panel does.
 """
 
 import enum
-import textwrap
 
 showing = None  # the view on show
 
@@ -48,8 +48,9 @@ def item(label, status="", value="", chevrons=0, first=False, last=False, dim=Fa
             "value": value, "at_start": first, "at_end": last}
 
 
-def wrap(line, width=0):
-    return textwrap.wrap(line, 40) or [""]
+def theme(name, default=0):
+    """A design token; off the panel there is no theme, so always the default."""
+    return default
 
 
 def press(key):
