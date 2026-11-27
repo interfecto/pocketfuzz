@@ -1,9 +1,13 @@
 """The fuzzing loop: change one message, replay, probe, and keep what made the target fail.
 
+``Campaign`` replays a recorded session. ``pocketfuzz.inline.InlineCampaign`` changes live traffic
+instead, and shares everything else through ``Run``: the events, the probes and the findings.
+
 A campaign writes JSON-lines events to ``<out>/events.jsonl`` and hands each one to an optional
 listener:
 
-- ``start``: target, transport, seed, first case, probe, number of messages;
+- ``start``: target, transport, seed, probe, and the first case and number of messages (or, inline,
+  the ports and how often a packet is changed);
 - ``probe``: the first probe, every failed probe and the first good one after a failure;
 - ``stats``: cases run, next case number, cases per second, findings, last probe state;
 - ``finding``: a confirmed failure, saved under ``<out>/findings/``;
@@ -29,7 +33,7 @@ from pathlib import Path
 from typing import IO
 
 from .finding import Finding, finding_dir, save_finding
-from .mutate import Case, make_case
+from .mutate import Case, Change, make_case
 from .probe import Probe, ProbeResult
 from .session import Session
 from .target import OK, REFUSED, Target, replay
@@ -59,25 +63,29 @@ class Settings:
     max_findings: int | None = None
     rate: float = 20.0  # cases per second at most; 0 means no limit
     timeout: float = 1.0  # seconds to wait for a connection or a reply
-    probe_every: int = 10  # probe after this many cases even when nothing looked wrong
-    probe_interval: float = 1.0  # seconds between probes while the target is down
+    # Replaying: a probe after probe_every cases even when nothing looked wrong, and every
+    # probe_interval seconds while the target is down. Inline: a probe every probe_interval seconds,
+    # and at most probe_every cases in between.
+    probe_every: int = 10
+    probe_interval: float = 1.0
     down_after: float = 3.0  # a failure counts once the target has been down this long
     recover_wait: float = 60.0  # seconds from the failure for the target to come back
     keep: int = 20  # cases saved with a finding; the trigger isn't always the last one
     stats_every: float = 5.0  # seconds between stats events
+    every: int = 10  # inline mode: every Nth packet with a payload is changed; 0 changes none
 
     def __post_init__(self) -> None:
         limits = tuple(value for value in (self.max_cases, self.max_findings) if value is not None)
-        counts = (self.seed, self.start_case, self.probe_every, self.keep, *limits)
+        counts = (self.seed, self.start_case, self.probe_every, self.keep, self.every, *limits)
         if not all(type(value) is int for value in counts):
-            raise ValueError("seed, start case, probe-every, keep and the limits must be whole numbers")
+            raise ValueError("seed, start case, probe-every, keep, every and the limits must be whole")
         if any(limit < 1 for limit in limits):
             raise ValueError("max-cases and max-findings must be at least 1")
         seconds = (self.timeout, self.probe_interval, self.down_after, self.recover_wait, self.stats_every)
         if not all(type(value) in (int, float) and math.isfinite(value) for value in (self.rate, *seconds)):
             raise ValueError("rates and seconds must be finite numbers")
-        if self.rate < 0 or self.start_case < 0:
-            raise ValueError("rate and start case can't be negative")
+        if min(self.rate, self.start_case, self.every) < 0:
+            raise ValueError("rate, start case and every can't be negative")
         if min(self.timeout, self.probe_interval, self.stats_every) <= 0:
             raise ValueError("timeout, probe interval and stats interval must be positive")
         if self.probe_every < 1 or self.keep < 1:
@@ -86,8 +94,9 @@ class Settings:
             raise ValueError("down-after must be between 0 and recover-wait")
 
 
-class Campaign:
-    """One fuzzing run against one target.
+class Run:
+    """One fuzzing run against one target: what a campaign of either kind does with its events,
+    its probes and a failed probe. A subclass brings the loop (``_fuzz``).
 
     ``run()`` blocks until the campaign ends. ``pause()``, ``resume()`` and ``stop()`` may be
     called from other threads. A campaign runs once.
@@ -95,32 +104,31 @@ class Campaign:
 
     def __init__(
         self,
-        session: Session,
         target: Target,
         probe: Probe,
         out_dir: str | Path,
-        settings: Settings = Settings(),
-        listener: Listener | None = None,
+        settings: Settings,
+        listener: Listener | None,
+        session: Session | None,
     ) -> None:
-        if session.transport != target.transport:
+        if session is not None and session.transport != target.transport:
             raise ValueError(f"the session is {session.transport} but the target is {target.transport}")
-        self.session = session
         self.target = target
         self.probe = probe
         self.out_dir = Path(out_dir)
         self.settings = settings
         self.listener = listener
+        self.session = session  # saved with each finding
         self.cases_run = 0
         self.findings = 0
         self.next_case = settings.start_case
-        self._recent: deque[Case] = deque(maxlen=settings.keep)
+        self._recent: deque[Case | Change] = deque(maxlen=settings.keep)
         self._stop = threading.Event()
         self._unpaused = threading.Event()
         self._unpaused.set()
         self._events: IO[str] | None = None
         self._last_probe: ProbeResult | None = None
         self._last_probe_at = 0.0
-        self._last_case_at = float("-inf")
         self._stats_at = 0.0
         self._stats_cases = 0
 
@@ -134,7 +142,6 @@ class Campaign:
     def stop(self) -> None:
         """Ends the campaign after the case in flight, a paused one too."""
         self._stop.set()
-        self._unpaused.set()
         self._unpaused.set()
 
     @property
@@ -152,9 +159,8 @@ class Campaign:
                 target=str(self.target),
                 transport=self.target.transport,
                 seed=self.settings.seed,
-                start_case=self.settings.start_case,
                 probe=self.probe.name,
-                messages=len(self.session.messages),
+                **self._start(),
             )
             try:
                 reason = self._fuzz()
@@ -165,51 +171,22 @@ class Campaign:
             self._emit_stop(reason)
         return reason
 
-    def _fuzz(self) -> str:
-        settings = self.settings
-        if not self._probe().ok:
-            return PROBE_FAILED
-        since_probe = 0
-        while True:
-            if self._stop.is_set():
-                return STOPPED
-            if settings.max_cases is not None and self.cases_run >= settings.max_cases:
-                # The last cases still get their probe, at once: one of them may have broken the target.
-                reason = self._check() if since_probe else None
-                return reason or MAX_CASES
-            self._pace()
-            self._unpaused.wait()  # after pacing, so a pause pressed during the wait holds the next case
-            if self._stop.is_set():
-                return STOPPED
-            case = make_case(self.session, settings.seed, self.next_case)
-            self._last_case_at = time.monotonic()
-            result = replay(self.target, case.messages(self.session), settings.timeout)
-            self.next_case += 1
-            self.cases_run += 1
-            since_probe += 1
-            if result.reached > case.index:  # the changed message went out
-                self._recent.append(case)
-            if result.status != OK or since_probe >= settings.probe_every:
-                since_probe = 0
-                reason = self._check()
-                if reason:
-                    return reason
-            if time.monotonic() - self._stats_at >= settings.stats_every:
-                self._emit_stats()
+    def _start(self) -> dict:
+        """What the start event says about this kind of campaign."""
+        raise NotImplementedError
 
-    def _pace(self) -> None:
-        """Waits until the next case is due under the rate limit."""
-        if self.settings.rate > 0:
-            delay = self._last_case_at + 1 / self.settings.rate - time.monotonic()
-            if delay > 0:
-                self._stop.wait(delay)
+    def _fuzz(self) -> str:
+        """Runs the campaign's cases and returns the stop reason."""
+        raise NotImplementedError
 
     def _check(self) -> str | None:
-        """Probes the target and saves a finding when a failure is confirmed. Returns a stop
-        reason, or None when fuzzing goes on."""
+        """Probes the target. Returns a stop reason, or None when fuzzing goes on."""
         result = self._probe()
-        if result.ok:
-            return None
+        return None if result.ok else self._failed(result)
+
+    def _failed(self, result: ProbeResult) -> str | None:
+        """Saves a finding once the failed probe is confirmed, and waits for the target to come
+        back. Returns a stop reason, or None when fuzzing goes on."""
         down_since = time.monotonic()
         probes = [_log_entry(result)]
         failure = self._confirm(result, down_since, probes)
@@ -237,7 +214,7 @@ class Campaign:
             number=finding.number,
             kind=finding.kind,
             label=finding.label,
-            case=None if trigger is None else {k: v for k, v in trigger.to_json().items() if k != "hex"},
+            case=None if trigger is None else trigger.brief(),
             path=str(directory),
         )
 
@@ -315,6 +292,64 @@ class Campaign:
         self._events.flush()
         if self.listener is not None:
             self.listener(event)
+
+
+class Campaign(Run):
+    """A campaign that replays a recorded session with one message changed per case."""
+
+    def __init__(
+        self,
+        session: Session,
+        target: Target,
+        probe: Probe,
+        out_dir: str | Path,
+        settings: Settings = Settings(),
+        listener: Listener | None = None,
+    ) -> None:
+        super().__init__(target, probe, out_dir, settings, listener, session)
+        self._last_case_at = float("-inf")
+
+    def _start(self) -> dict:
+        return {"start_case": self.settings.start_case, "messages": len(self.session.messages)}
+
+    def _fuzz(self) -> str:
+        settings = self.settings
+        if not self._probe().ok:
+            return PROBE_FAILED
+        since_probe = 0
+        while True:
+            if self._stop.is_set():
+                return STOPPED
+            if settings.max_cases is not None and self.cases_run >= settings.max_cases:
+                # The last cases still get their probe, at once: one of them may have broken the target.
+                reason = self._check() if since_probe else None
+                return reason or MAX_CASES
+            self._pace()
+            self._unpaused.wait()  # after pacing, so a pause pressed during the wait holds the next case
+            if self._stop.is_set():
+                return STOPPED
+            case = make_case(self.session, settings.seed, self.next_case)
+            self._last_case_at = time.monotonic()
+            result = replay(self.target, case.messages(self.session), settings.timeout)
+            self.next_case += 1
+            self.cases_run += 1
+            since_probe += 1
+            if result.reached > case.index:  # the changed message went out
+                self._recent.append(case)
+            if result.status != OK or since_probe >= settings.probe_every:
+                since_probe = 0
+                reason = self._check()
+                if reason:
+                    return reason
+            if time.monotonic() - self._stats_at >= settings.stats_every:
+                self._emit_stats()
+
+    def _pace(self) -> None:
+        """Waits until the next case is due under the rate limit."""
+        if self.settings.rate > 0:
+            delay = self._last_case_at + 1 / self.settings.rate - time.monotonic()
+            if delay > 0:
+                self._stop.wait(delay)
 
 
 def reproduce(

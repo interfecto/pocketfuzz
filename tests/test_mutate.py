@@ -4,7 +4,9 @@ from pocketfuzz.mutate import (
     BOUNDARY,
     MAX_MESSAGE,
     OPERATORS,
+    SAME_LENGTH,
     Case,
+    Change,
     Rng,
     bit_flip,
     boundary,
@@ -13,6 +15,7 @@ from pocketfuzz.mutate import (
     insert_bytes,
     length_field,
     make_case,
+    make_change,
     repeat_chunk,
     splice,
     truncate,
@@ -140,6 +143,25 @@ class OperatorTest(unittest.TestCase):
                 self.assertIsNotNone(out, name)
             else:
                 self.assertIsNone(out, name)
+
+
+class ChangeTest(unittest.TestCase):
+    def test_a_change_keeps_the_length_and_is_reproducible(self):
+        for number in range(1, 200):
+            change = make_change(7, number, TLV)
+            self.assertIn(change.operator, SAME_LENGTH)
+            self.assertEqual((change.number, change.before, len(change.after)), (number, TLV, len(TLV)))
+            self.assertNotEqual(change.after, TLV)
+            self.assertEqual(make_change(7, number, TLV), change)
+
+    def test_round_trip(self):
+        change = make_change(7, 1, TLV)
+        self.assertEqual(Change.from_json(change.to_json()), change)
+        self.assertEqual(change.brief(), {"number": 1, "operator": change.operator})
+
+    def test_a_replay_sends_the_changed_payload_alone(self):
+        change = make_change(7, 1, TLV)
+        self.assertEqual(change.messages(SESSION), (Message(SEND, change.after),))
 
 
 if __name__ == "__main__":

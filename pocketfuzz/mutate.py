@@ -1,7 +1,9 @@
 """Deterministic mutations: one changed message per test case.
 
 A case is derived from ``(campaign seed, case number)`` alone, so the same pair always gives the
-same bytes, on any machine and any Python version.
+same bytes, on any machine and any Python version. A campaign that replays a session changes one
+of its messages (``make_case``); inline mode changes a packet's payload on its way to the target
+and has to keep its length (``make_change``).
 """
 
 from __future__ import annotations
@@ -11,7 +13,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TypeVar
 
-from .session import MAX_MESSAGE, Message, Session
+from .session import MAX_MESSAGE, SEND, Message, Session
 
 T = TypeVar("T")
 
@@ -145,6 +147,8 @@ OPERATORS: dict[str, Operator] = {
     "insert": insert_bytes,
     "splice": splice,
 }
+#: The operators that keep a message's length, so a changed TCP segment still fits its stream.
+SAME_LENGTH = ("bitflip", "byte", "boundary", "length")
 
 
 @dataclass(frozen=True)
@@ -159,12 +163,41 @@ class Case:
     def messages(self, session: Session) -> tuple[Message, ...]:
         return session.replaced(self.index, self.data)
 
+    def brief(self) -> dict:
+        """The case without its bytes, for events."""
+        return {"number": self.number, "index": self.index, "operator": self.operator}
+
     def to_json(self) -> dict:
-        return {"number": self.number, "index": self.index, "operator": self.operator, "hex": self.data.hex()}
+        return {**self.brief(), "hex": self.data.hex()}
 
     @classmethod
     def from_json(cls, obj: dict) -> Case:
         return cls(obj["number"], obj["index"], obj["operator"], bytes.fromhex(obj["hex"]))
+
+
+@dataclass(frozen=True)
+class Change:
+    """One test case of an inline run: a packet's payload as it came and as it went on."""
+
+    number: int
+    operator: str
+    before: bytes
+    after: bytes
+
+    def messages(self, session: Session | None = None) -> tuple[Message, ...]:
+        """What a replay sends: the changed payload alone, on a connection of its own. The
+        conversation it was part of isn't kept, so a target that needs it may react differently."""
+        return (Message(SEND, self.after),)
+
+    def brief(self) -> dict:
+        return {"number": self.number, "operator": self.operator}
+
+    def to_json(self) -> dict:
+        return {**self.brief(), "before": self.before.hex(), "after": self.after.hex()}
+
+    @classmethod
+    def from_json(cls, obj: dict) -> Change:
+        return cls(obj["number"], obj["operator"], bytes.fromhex(obj["before"]), bytes.fromhex(obj["after"]))
 
 
 def make_case(session: Session, seed: int, number: int) -> Case:
@@ -189,6 +222,20 @@ def make_case(session: Session, seed: int, number: int) -> Case:
     # Unreachable: bit_flip changes any non-empty message in place, insert_bytes changes an
     # empty one, and both stay within the limit.
     raise AssertionError("no operator changed the message")
+
+
+def make_change(seed: int, number: int, data: bytes) -> Change:
+    """Derives case ``number`` of the inline run with ``seed`` for the non-empty payload ``data``.
+    When the drawn operator doesn't apply or leaves it unchanged, the next one in ``SAME_LENGTH``
+    order is tried."""
+    rng = Rng(seed, number)
+    first = rng.below(len(SAME_LENGTH))
+    for name in SAME_LENGTH[first:] + SAME_LENGTH[:first]:
+        out = OPERATORS[name](rng, data, ())
+        if out is not None and out != data:
+            return Change(number, name, data, out)
+    # Unreachable: bit_flip changes any non-empty data.
+    raise AssertionError("no operator changed the data")
 
 
 def _put_int(data: bytes, pos: int, width: int, value: int, endian: str) -> bytes:

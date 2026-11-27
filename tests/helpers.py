@@ -1,5 +1,6 @@
 """Local test targets: in-process socket servers and the supervised buggy server."""
 
+import contextlib
 import os
 import signal
 import socket
@@ -68,7 +69,9 @@ class BuggyServer:
 
     def stop(self):
         # The supervisor exits only after its server did, so a finished supervisor leaves nothing.
-        if self.process.poll() is None:
-            os.killpg(self.process.pid, signal.SIGTERM)
+        # One that finishes just now leaves a group that can't be signalled any more.
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            if self.process.poll() is None:
+                os.killpg(self.process.pid, signal.SIGTERM)
         self.process.wait()
         self.process.stdout.close()

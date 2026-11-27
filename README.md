@@ -11,8 +11,10 @@ Written for Flipper One (`app/`). The engine needs Python 3.11+ and nothing else
 
 - Engine and CLI work. The tests run them against a deliberately buggy local server.
 - The Flipper One app hasn't run on hardware yet. Its tests use a stand-in for `flipctl`.
-- Inline mode (Flipper One between two devices) is researched, not built:
-  [docs/inline-mode.md](docs/inline-mode.md).
+- Inline mode (Flipper One between two devices, changing the target's packets on the way) works on
+  a stock Linux kernel in network namespaces: relay, campaign, findings. It hasn't run on Flipper
+  One yet. See [docs/inline-mode.md](docs/inline-mode.md).
+- What to run first on a device: [docs/device-test.md](docs/device-test.md).
 
 ## Try it
 
@@ -24,6 +26,34 @@ python3 -m pocketfuzz replay runs/<date-time>/findings/001-service-died
 ```
 
 Each command has `--help`.
+
+## Inline mode
+
+Instead of replaying a session, pocketfuzz can change a target's live traffic. The device goes
+between the target and whatever talks to it, bridges its two Ethernet ports, and changes one packet
+in N on its way to the target:
+
+```sh
+python3 -m pocketfuzz inline end0 end1 192.168.1.40:554 --address 192.168.1.250/24
+```
+
+- `--address` is a free address in the target's network. The device takes it on the bridge, so that
+  its probes reach the target. It probes once a second and changes at most 10 packets in between
+  (`--probe-interval`, `--probe-every`). Nothing is changed before the first probe has passed.
+  The target can't be an IPv6 link-local address.
+- `--every 0` changes nothing: the campaign only bridges the ports and probes.
+- Without `--session`, the probe opens a TCP connection. With it, the probe replays that session.
+  A UDP target needs one, with a request and its answer.
+- A change keeps the payload's length. Only unfragmented TCP and UDP packets are changed, on
+  untagged links; everything else passes as it is.
+- Linux only, with `ip` (iproute2) and `nft` (nftables). It needs root for the bridge and the
+  packet queue: it starts its relay through `sudo -n` unless it is root already.
+- The two ports are bridged until the campaign ends, so the device's own connections over them
+  stop: start it from the panel, a serial console or Wi-Fi. If the campaign dies, the relay ends
+  too and sets the network back.
+- A finding holds the last changed packets (`--keep`, 20). The one that broke the target is among
+  them if the target failed before the next probe; it isn't always the very last. `replay` sends a
+  changed payload alone, on a new connection (`--all`: each of them).
 
 ## Sessions
 
@@ -63,8 +93,19 @@ late can land on a later case; `--probe-every 1` narrows it down.
    `session` is relative to the plan. Keep JSON sessions outside `campaigns/`, since every JSON file
    there is read as a plan. Optional keys: `probe` and the campaign settings of `run`, with
    underscores (`seed`, `rate`, `max_findings`, …).
+
+   A plan for inline mode has `inline`, the address the device takes on the bridge, and needs no
+   session:
+
+   ```json
+   {"name": "Camera, live", "target": "192.168.1.40:554", "inline": "192.168.1.250/24", "every": 20}
+   ```
+
+   Optional there: `session` (for the session probe), `transport` (`udp`), `ports` (default
+   `["end0", "end1"]`) and `every` (default 10).
 3. Pick a plan and confirm the target. Back sends the app to the background, and the campaign keeps
-   running. Findings can be replayed once it has ended.
+   running. Findings can be replayed once it has ended (those of an inline plan only with `replay`
+   on the command line).
 
 Runs go to `~/pocketfuzz/runs/`.
 
@@ -75,10 +116,14 @@ Runs go to `~/pocketfuzz/runs/`.
   allows.
 - Targets are IP addresses, IPv4 or IPv6 (link-local with its interface: `[fe80::1%eth0]:80`).
   Damaged conversations in a capture are skipped. Data lost at the very end of a capture can't be
-  noticed.
+  noticed, nor what came before a capture that began after the connection did.
 
 ## Tests
 
 `python3 -m unittest discover -s tests -t .`
+
+The 17 lab tests of inline mode are skipped there: they need root and network namespaces of their
+own, so they run in a throwaway container, `tests/inline-lab.sh` (Docker), or on the device
+([docs/device-test.md](docs/device-test.md)).
 
 MIT license.

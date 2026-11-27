@@ -88,7 +88,7 @@ class AppTest(unittest.TestCase):
         self.assertIsNotNone(finding["after"])
 
         press(Key.EDIT)  # Findings
-        self.assertEqual(screens.findings.drawn[0]["label"], "1 Service died")
+        self.assertEqual(screens.findings.drawn[0]["label"], "1 Service Died")
         press(Key.OK)
         self.assertIs(flipctl.showing, screens.detail)
         self.assertEqual(screens.detail.buttons[4], "Replay")
@@ -109,6 +109,34 @@ class AppTest(unittest.TestCase):
         self.assertIs(flipctl.showing, screens.plans)
         first, second = screens.plans.drawn
         self.assertEqual((first["tag"], first["status"], second["label"]), ("now", "max findings", "TLV"))
+
+    def test_an_inline_plan_runs_through_the_relay(self):
+        server = BuggyServer("C", restart_delay=1.0)
+        self.addCleanup(server.stop)
+        plan = dict(name="TLV, live", target=str(server.target), inline="127.0.0.2/8", every=1)
+        plan |= {**SETTINGS, "seed": 3, "max_findings": 1}  # the stand-in relay's case 22 is bug C
+        del plan["rate"]
+        (self.home / "campaigns" / "live.json").write_text(json.dumps(plan))
+        fake = [sys.executable, "-m", "tests.fake_relay"]
+        relay = mock.patch("pocketfuzz.inline.relay_command", lambda: fake)
+        relay.start()
+        self.addCleanup(relay.stop)
+        screens = app.Screens(app.Fuzzer(self.home))
+        fuzzer = screens.fuzzer
+        self.addCleanup(self.stop, fuzzer)
+        screens.plans.show()
+        self.assertEqual(screens.plans.drawn[0]["status"], f"{server.target.port}/tcp inline")
+        press(Key.OK)
+        warning = " ".join(row["label"] for row in screens.warning.drawn)
+        self.assertIn("changes live traffic to 127.0.0.1", warning)
+        self.assertIn("end0 and end1 are bridged until it ends.", warning)
+        press(Key.RUN)  # Yes
+        self.wait_for(fuzzer, lambda: fuzzer.stopped is not None and not fuzzer.busy)
+        self.assertEqual((fuzzer.state(), fuzzer.error), ("max findings", ""))
+        press(Key.EDIT, Key.OK)  # Findings, then the finding
+        labels = [row["label"] for row in screens.detail.drawn]
+        self.assertEqual(labels[:3], ["Finding 1", "Case", "Change"])
+        self.assertEqual(screens.detail.buttons[4], "")  # no Replay for a packet of a live conversation
 
     def test_pause_and_stop(self):
         screens = self.open_app()

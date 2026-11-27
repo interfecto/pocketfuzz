@@ -2,7 +2,8 @@
 
 A finding directory holds ``finding.json`` (what happened, the cases that led up to it, the probe
 log and the probe settings) and ``session.json`` (the unchanged session), so it can be replayed on
-its own.
+its own. An inline finding's cases are changed packets, and it has a session only when its probe
+replays one.
 """
 
 from __future__ import annotations
@@ -12,7 +13,7 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .mutate import Case
+from .mutate import Case, Change
 from .session import Session
 from .target import NO_REPLY, REFUSED, UNREACHABLE, Target
 
@@ -31,7 +32,7 @@ class Finding:
     target: Target
     seed: int
     found_at: float  # Unix time
-    cases: list[Case]  # oldest first; the last one reached the target just before it failed
+    cases: list[Case | Change]  # oldest first; the last one reached the target just before it failed
     probe: str  # the probe and its settings, to replay the finding the same way
     timeout: float
     down_after: float
@@ -50,7 +51,7 @@ class Finding:
         return label
 
     @property
-    def trigger(self) -> Case | None:
+    def trigger(self) -> Case | Change | None:
         return self.cases[-1] if self.cases else None
 
     def to_json(self) -> dict:
@@ -79,7 +80,7 @@ class Finding:
             target=Target.parse(obj["target"], obj["transport"]),
             seed=obj["seed"],
             found_at=obj["found_at"],
-            cases=[Case.from_json(case) for case in obj["cases"]],
+            cases=[(Change if "before" in case else Case).from_json(case) for case in obj["cases"]],
             probe=obj["probe"],
             timeout=obj["timeout"],
             down_after=obj["down_after"],
@@ -92,22 +93,25 @@ def finding_dir(findings_root: Path, finding: Finding) -> Path:
     return findings_root / f"{finding.number:03d}-{finding.kind}"
 
 
-def save_finding(directory: Path, finding: Finding, session: Session) -> None:
+def save_finding(directory: Path, finding: Finding, session: Session | None) -> None:
     """Writes the finding into ``directory``. Each file is replaced in one step, so a reader
     never sees half a file."""
     directory.mkdir(parents=True, exist_ok=True)
-    _write_json(directory / "session.json", session.to_json())
+    if session is not None:
+        _write_json(directory / "session.json", session.to_json())
     _write_json(directory / "finding.json", finding.to_json())
 
 
-def load_finding(directory: str | Path) -> tuple[Finding, Session]:
+def load_finding(directory: str | Path) -> tuple[Finding, Session | None]:
     directory = Path(directory)
     try:
         finding = Finding.from_json(json.loads((directory / "finding.json").read_text(encoding="utf-8")))
     except (KeyError, TypeError, AttributeError) as error:
         raise ValueError(f"{directory / 'finding.json'} is not a pocketfuzz finding ({error!r})") from None
-    session = Session.from_json(json.loads((directory / "session.json").read_text(encoding="utf-8")))
-    return finding, session
+    saved = directory / "session.json"
+    if saved.exists() or any(isinstance(case, Case) for case in finding.cases):  # those need it
+        return finding, Session.from_json(json.loads(saved.read_text(encoding="utf-8")))
+    return finding, None
 
 
 def _write_json(path: Path, obj: object) -> None:

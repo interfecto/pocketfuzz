@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 
 from pocketfuzz.finding import Finding, finding_dir, load_finding, save_finding
-from pocketfuzz.mutate import Case
+from pocketfuzz.mutate import Case, Change
 from pocketfuzz.session import RECV, SEND, Message, Session
 from pocketfuzz.target import NO_REPLY, REFUSED, Target
 
@@ -38,6 +38,22 @@ class FindingTest(unittest.TestCase):
             loaded, session = load_finding(directory)
         self.assertEqual(loaded, original)
         self.assertEqual(session, SESSION)
+
+    def test_an_inline_finding_holds_changed_packets_and_needs_no_session(self):
+        original = finding(cases=[Change(4, "bitflip", b"\x01\x00", b"\x01\x80")], probe="connect")
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = finding_dir(Path(tmp), original)
+            save_finding(directory, original, None)
+            self.assertEqual([p.name for p in directory.iterdir()], ["finding.json"])
+            self.assertEqual(load_finding(directory), (original, None))
+
+    def test_a_replayed_finding_without_its_session_does_not_load(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = finding_dir(Path(tmp), finding())
+            save_finding(directory, finding(), SESSION)
+            (directory / "session.json").unlink()
+            with self.assertRaises(FileNotFoundError):
+                load_finding(directory)
 
     def test_damaged_finding_is_a_value_error(self):
         with tempfile.TemporaryDirectory() as tmp:

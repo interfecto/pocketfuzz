@@ -73,14 +73,14 @@ class ReplayProbe:
         return _result(replay(self.target, self.messages, self.timeout), self.expect)
 
 
-def make_probe(kind: str, target: Target, session: Session, timeout: float) -> Probe:
+def make_probe(kind: str, target: Target, session: Session | None, timeout: float) -> Probe:
     """Builds a probe by name: ``session`` replays the unchanged session, ``connect`` opens a TCP
     connection, ``http`` sends ``GET /`` and wants an HTTP status line back (any status)."""
     if kind == "connect":
         return ConnectProbe(target, timeout)
     if kind == "session":
-        if not session.expects_reply:
-            raise ValueError("the session has no reply to wait for; choose another probe")
+        if session is None or not session.expects_reply:
+            raise ValueError("the session probe needs a session with a reply; choose another probe")
         return ReplayProbe("session", target, session.messages, timeout)
     if kind == "http":
         messages = (Message(SEND, HTTP_REQUEST), Message(RECV, HTTP_ANSWER))

@@ -1,4 +1,4 @@
-"""Command line: ``python3 -m pocketfuzz run | replay | show``."""
+"""Command line: ``python3 -m pocketfuzz run | inline | replay | show``."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import secrets
 import signal
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
 from . import __version__
@@ -18,16 +19,24 @@ from .campaign import (
     PROBE_FAILED,
     REPRODUCED,
     Campaign,
+    Run,
     Settings,
     new_run_dir,
     replay_finding,
 )
 from .finding import KINDS, load_finding
+from .inline import InlineCampaign, RelayError
+from .mutate import Change
 from .probe import PROBES, make_probe
 from .session import SessionError, load_session
 from .target import Target, TargetError
 
 WARNING = "This may crash or reset {target}. Only test devices you own or are authorized to test."
+INLINE_WARNING = (
+    "This changes live traffic to {target} and may crash or reset it. Only test devices you own or"
+    " are authorized to test. {ports} are bridged until it ends: this device's own connections over"
+    " them stop."
+)
 HEXDUMP_LIMIT = 256  # bytes of the changed message that ``show`` prints
 
 
@@ -35,7 +44,7 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         return args.command(args)
-    except (SessionError, TargetError, ValueError, OSError) as error:
+    except (SessionError, TargetError, RelayError, ValueError, OSError) as error:
         print(f"pocketfuzz: {error}", file=sys.stderr)
         return 2
 
@@ -49,22 +58,22 @@ def _parser() -> argparse.ArgumentParser:
     run.set_defaults(command=_run)
     run.add_argument("session", type=Path, help="session file (.json) or capture (.pcap)")
     run.add_argument("target", help="the target as address:port")
-    run.add_argument("--seed", type=int, help="campaign seed (default: random)")
     run.add_argument("--start-case", type=_count, default=0, help="first case number (resume)")
-    run.add_argument("--max-cases", type=_count, help="stop after this many cases")
-    run.add_argument("--max-findings", type=_count, help="stop after this many findings")
     run.add_argument("--rate", type=_number, default=20.0, help="cases per second at most, 0 = no limit (20)")
-    run.add_argument("--keep", type=_count, default=20, help="cases saved with a finding (20)")
-    run.add_argument("--out", type=Path, help="output directory (default: runs/<date-time>)")
     run.add_argument("--probe", choices=PROBES, default="session", help="health probe (session)")
-    run.add_argument("--timeout", type=_positive, default=1.0, help="seconds to wait for the target (1)")
-    run.add_argument("--probe-every", type=_count, default=10, help="probe after this many cases (10)")
-    run.add_argument("--probe-interval", type=_positive, default=1.0,
-        help="seconds between probes when down (1)")
-    run.add_argument("--down-after", type=_number, default=3.0,
-        help="seconds of failed probes that count (3)")
-    run.add_argument("--recover-wait", type=_number, default=60.0, help="seconds to wait for a comeback (60)")
-    run.add_argument("--yes", action="store_true", help="skip the confirmation question")
+    _add_watch_arguments(run)
+
+    inline = commands.add_parser("inline", help="fuzz a target's live traffic, from between it and its peer")
+    inline.set_defaults(command=_inline)
+    inline.add_argument("ports", nargs=2, metavar="port", help="the two Ethernet ports to bridge (end0 end1)")
+    inline.add_argument("target", help="the target as address:port")
+    inline.add_argument("--address", required=True, help="this device's address on the bridge, with prefix")
+    inline.add_argument("--every", type=_count, default=10,
+        help="change every Nth packet with a payload; 0 changes none (10)")
+    inline.add_argument("--session", type=Path, help="session for the session probe; sets the transport too")
+    inline.add_argument("--udp", action="store_true", help="the traffic is UDP (default: TCP)")
+    inline.add_argument("--probe", choices=PROBES, help="health probe (session with --session, else connect)")
+    _add_watch_arguments(inline)
 
     replay = commands.add_parser("replay", help="replay a finding and check whether the target fails again")
     replay.set_defaults(command=_replay)
@@ -82,6 +91,25 @@ def _parser() -> argparse.ArgumentParser:
     show.set_defaults(command=_show)
     show.add_argument("finding", type=Path, help="finding directory")
     return parser
+
+
+def _add_watch_arguments(parser: argparse.ArgumentParser) -> None:
+    """What every kind of campaign takes: its seed, its limits and how it watches the target."""
+    parser.add_argument("--seed", type=int, help="campaign seed (default: random)")
+    parser.add_argument("--max-cases", type=_count, help="stop after this many cases")
+    parser.add_argument("--max-findings", type=_count, help="stop after this many findings")
+    parser.add_argument("--keep", type=_count, default=20, help="cases saved with a finding (20)")
+    parser.add_argument("--out", type=Path, help="output directory (default: runs/<date-time>)")
+    parser.add_argument("--timeout", type=_positive, default=1.0, help="seconds to wait for the target (1)")
+    parser.add_argument("--probe-every", type=_count, default=10,
+        help="cases between two probes at most (10)")
+    parser.add_argument("--probe-interval", type=_positive, default=1.0,
+        help="seconds between probes when down (1)")
+    parser.add_argument("--down-after", type=_number, default=3.0,
+        help="seconds of failed probes that count (3)")
+    parser.add_argument("--recover-wait", type=_number, default=60.0,
+        help="seconds to wait for a comeback (60)")
+    parser.add_argument("--yes", action="store_true", help="skip the confirmation question")
 
 
 def _count(text: str) -> int:
@@ -109,43 +137,81 @@ def _run(args: argparse.Namespace) -> int:
     address = Target.parse(args.target)
     session = load_session(args.session, port=address.port)
     target = dataclasses.replace(address, transport=session.transport)
-    settings = Settings(
+    settings = _settings(args, start_case=args.start_case, rate=args.rate)
+    probe = make_probe(args.probe, target, session, args.timeout)
+    if not _confirm(WARNING.format(target=target), args.yes):
+        return 1
+    out = args.out or new_run_dir(Path("runs"))
+    campaign = Campaign(session, target, probe, out, settings, listener=_print_event)
+    reason = _fuzz(campaign)
+    print(f"resume with --seed {settings.seed} --start-case {campaign.next_case}")
+    return 1 if reason == PROBE_FAILED else 0
+
+
+def _inline(args: argparse.Namespace) -> int:
+    address = Target.parse(args.target)
+    session = load_session(args.session, port=address.port) if args.session else None
+    if args.udp and session is not None and session.transport != "udp":
+        raise ValueError(f"--udp, but the session is {session.transport}")
+    transport = session.transport if session else "udp" if args.udp else "tcp"
+    target = dataclasses.replace(address, transport=transport)
+    settings = _settings(args, every=args.every)
+    probe = make_probe(args.probe or ("session" if session else "connect"), target, session, args.timeout)
+    out = args.out or new_run_dir(Path("runs"))
+    campaign = InlineCampaign(target, args.ports, args.address, probe, out, settings, _print_event, session)
+    if not _confirm(INLINE_WARNING.format(target=target, ports=" and ".join(args.ports)), args.yes):
+        return 1
+    return 1 if _fuzz(campaign) == PROBE_FAILED else 0
+
+
+def _settings(args: argparse.Namespace, **more: object) -> Settings:
+    return Settings(
         seed=secrets.randbits(32) if args.seed is None else args.seed,
-        start_case=args.start_case,
         max_cases=args.max_cases,
         max_findings=args.max_findings,
-        rate=args.rate,
         timeout=args.timeout,
         probe_every=args.probe_every,
         probe_interval=args.probe_interval,
         down_after=args.down_after,
         recover_wait=args.recover_wait,
         keep=args.keep,
+        **more,
     )
-    probe = make_probe(args.probe, target, session, args.timeout)
-    if not _confirm(target, args.yes):
-        return 1
-    out = args.out or new_run_dir(Path("runs"))
-    campaign = Campaign(session, target, probe, out, settings, listener=_print_event)
-    previous = signal.signal(signal.SIGINT, lambda *_: campaign.stop())
+
+
+def _fuzz(campaign: Run) -> str:
+    """Runs the campaign until it ends or Ctrl-C stops it, and returns the stop reason.
+
+    Python handles Ctrl-C in the main thread, between any two steps of it. So the handler only
+    notes the Ctrl-C, and the campaign runs in a thread of its own, where this one can stop it:
+    stopping it from the handler could interrupt the very lock that stopping needs."""
+    interrupts = []
+    previous = signal.signal(signal.SIGINT, lambda *_: interrupts.append(True))
     try:
-        reason = campaign.run()
+        with ThreadPoolExecutor(max_workers=1) as thread:
+            running = thread.submit(campaign.run)
+            stopping = False
+            while wait([running], timeout=0.2).not_done:
+                if interrupts and not stopping:
+                    stopping = True
+                    campaign.stop()
+            reason = running.result()
     finally:
         signal.signal(signal.SIGINT, previous)
-    print(f"events: {out / 'events.jsonl'}")
-    return 1 if reason == PROBE_FAILED else 0
+    print(f"events: {campaign.out_dir / 'events.jsonl'}")
+    return reason
 
 
 def _replay(args: argparse.Namespace) -> int:
     finding, session = load_finding(args.finding)
-    target = Target.parse(args.target, session.transport) if args.target else finding.target
+    target = Target.parse(args.target, finding.target.transport) if args.target else finding.target
     cases = finding.cases if args.all else finding.cases[-1:]
     if not cases:
         raise ValueError("this finding holds no case: the target failed before a case reached it")
     timeout = finding.timeout if args.timeout is None else args.timeout
     down_after = finding.down_after if args.down_after is None else args.down_after
     probe = make_probe(args.probe or finding.probe, target, session, timeout)
-    if not _confirm(target, args.yes):
+    if not _confirm(WARNING.format(target=target), args.yes):
         return 1
     print(f"replaying {len(cases)} case(s) to {target}")
     verdict, result = replay_finding(finding, session, cases, target, probe, timeout, down_after, args.wait)
@@ -171,17 +237,22 @@ def _show(args: argparse.Namespace) -> int:
     if trigger is None:
         print("No case reached the target before it failed.")
     else:
-        sends = session.send_indices
-        print(
-            f"Case     {trigger.number:,} · message {sends.index(trigger.index) + 1} of {len(sends)}"
-            f" · {trigger.operator} · {len(trigger.data)} bytes"
-            f" (was {len(session.messages[trigger.index].data)})"
-        )
+        if isinstance(trigger, Change):  # inline: a packet's payload, changed on its way
+            data = trigger.after
+            how = f"a packet on its way · {trigger.operator} · {len(data)} bytes"
+            print(f"Case     {trigger.number:,} · {how}")
+        else:
+            data, sends = trigger.data, session.send_indices
+            print(
+                f"Case     {trigger.number:,} · message {sends.index(trigger.index) + 1} of {len(sends)}"
+                f" · {trigger.operator} · {len(data)} bytes"
+                f" (was {len(session.messages[trigger.index].data)})"
+            )
         print(f"Saved    {len(finding.cases)} case(s) leading up to the failure")
         print()
-        print(_hexdump(trigger.data[:HEXDUMP_LIMIT]))
-        if len(trigger.data) > HEXDUMP_LIMIT:
-            print(f"... {len(trigger.data) - HEXDUMP_LIMIT} more bytes")
+        print(_hexdump(data[:HEXDUMP_LIMIT]))
+        if len(data) > HEXDUMP_LIMIT:
+            print(f"... {len(data) - HEXDUMP_LIMIT} more bytes")
     print()
     print("Probes")
     for probe in finding.probes:
@@ -190,8 +261,8 @@ def _show(args: argparse.Namespace) -> int:
     return 0
 
 
-def _confirm(target: Target, yes: bool) -> bool:
-    print(WARNING.format(target=target))
+def _confirm(warning: str, yes: bool) -> bool:
+    print(warning)
     if yes:
         return True
     if not sys.stdin.isatty():
@@ -205,30 +276,30 @@ def _confirm(target: Target, yes: bool) -> bool:
 
 
 def _print_event(event: dict) -> None:
+    """Prints an event as one line, at once: through a pipe too, a finding shows when it happens."""
     kind = event["event"]
     if kind == "start":
-        print(
-            f"fuzzing {event['target']} ({event['transport']}), seed {event['seed']},"
-            f" from case {event['start_case']}"
-        )
+        if "inline" in event:
+            changed = f"one packet in {event['every']}" if event["every"] else "no packet"
+            how = f"inline between {' and '.join(event['inline'])}, {changed} changed"
+        else:
+            how = f"from case {event['start_case']}"
+        line = f"fuzzing {event['target']} ({event['transport']}), seed {event['seed']}, {how}"
     elif kind == "stats":
-        print(
-            f"cases {event['cases']:,}  {event['rate']}/s"
-            f"  findings {event['findings']}  probe {event['probe']}"
-        )
+        counts = f"cases {event['cases']:,}  {event['rate']}/s  findings {event['findings']}"
+        line = f"{counts}  probe {event['probe']}"
     elif kind == "probe":
-        print(f"probe: {event['state']} {event['detail']}".rstrip())
+        line = f"probe: {event['state']} {event['detail']}".rstrip()
     elif kind == "finding":
         case = event["case"]
         where = "no case" if case is None else f"case {case['number']}, {case['operator']}"
-        print(f"FINDING {event['number']}: {event['label']} ({where}) -> {event['path']}")
+        line = f"FINDING {event['number']}: {event['label']} ({where}) -> {event['path']}"
     elif kind == "recovered":
-        print(f"finding {event['number']}: the target came back after {event['after']} s")
-    elif kind == "stop":
-        print(
-            f"stopped ({event['reason']}) after {event['cases']:,} cases with {event['findings']} finding(s);"
-            f" resume with --seed {event['seed']} --start-case {event['next_case']}"
-        )
+        line = f"finding {event['number']}: the target came back after {event['after']} s"
+    else:
+        found = f"{event['cases']:,} cases with {event['findings']} finding(s)"
+        line = f"stopped ({event['reason']}) after {found}"
+    print(line, flush=True)
 
 
 def _hexdump(data: bytes) -> str:

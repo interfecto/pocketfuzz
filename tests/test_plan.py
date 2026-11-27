@@ -51,9 +51,42 @@ class PlanTest(unittest.TestCase):
         (self.dir / "s.json").write_text(TLV_SESSION.read_text())
         self.assertEqual(len(load_plan(self.write("p.json", session="s.json")).session.messages), 6)
 
+    def test_an_inline_plan(self):
+        live = dict(session=None, target="192.168.1.40:554", inline="192.168.1.250/24")
+        plan = load_plan(self.write("live.json", **live, every=20))
+        self.assertEqual((plan.inline, plan.ports), ("192.168.1.250/24", ("end0", "end1")))
+        self.assertEqual((plan.session, plan.probe, plan.target.transport), (None, "connect", "tcp"))
+        self.assertEqual(plan.make_settings().every, 20)
+        plan = load_plan(self.write("ports.json", **live, ports=["eth1", "eth2"]))
+        self.assertEqual(plan.ports, ("eth1", "eth2"))
+
+    def test_an_inline_plan_with_a_session_probes_with_it(self):
+        plan = load_plan(self.write("live.json", inline="127.0.0.2/8"))
+        self.assertEqual((plan.probe, len(plan.session.messages)), ("session", 6))
+        self.assertEqual(load_plan(self.write("replayed.json")).inline, "")
+
+    def test_rejected_inline_plans(self):
+        live = dict(session=None, target="192.168.1.40:554", inline="192.168.1.250/24")
+        cases = {
+            "no prefix": {"inline": "192.168.1.250"},
+            "no address": {"inline": ""},
+            "another network": {"inline": "10.0.0.5/24"},
+            "the target's own address": {"inline": "192.168.1.40/24"},
+            "one port": {"ports": ["end0"]},
+            "ports not names": {"ports": [0, 1]},
+            "udp needs a session to probe with": {"transport": "udp"},
+            "not the session's transport": {"session": str(TLV_SESSION), "transport": "udp"},
+            "unknown transport": {"transport": "sctp"},
+        }
+        for label, change in cases.items():
+            with self.subTest(label):
+                with self.assertRaises(PlanError):
+                    load_plan(self.write("bad.json", **{**live, **change}))
+
     def test_rejected_plans(self):
         cases = {
             "missing target": {"target": None},
+            "neither session nor inline": {"session": None},
             "unknown key": {"targte": "x"},
             "bad probe": {"probe": "ping"},
             "bad setting": {"rate": -1},

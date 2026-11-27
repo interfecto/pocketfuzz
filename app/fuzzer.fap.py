@@ -13,6 +13,10 @@ pocketfuzz/plan.py), and `runs`, where each campaign keeps its events and findin
 address here: a campaign's target is the one its plan names, and nothing is sent before a Yes on
 the warning.
 
+A plan marked inline changes the target's live traffic instead: the engine bridges the two
+Ethernet ports between the target and whatever talks to it, through its relay, which it starts as
+root (pocketfuzz/inline.py).
+
 A campaign runs in a thread that reports through a queue the panel's loop reads, so Back, which
 sends the app to the background, leaves it running for as long as it takes.
 
@@ -45,6 +49,7 @@ try:
         replay_finding,
     )
     from pocketfuzz.finding import load_finding
+    from pocketfuzz.inline import InlineCampaign
     from pocketfuzz.plan import load_plans
     from pocketfuzz.probe import make_probe
 except ImportError as error:
@@ -54,7 +59,7 @@ else:
 
 STATS_EVERY = 1.0  # seconds between the engine's stats events, so the screen keeps up
 REPLAY_WAIT = 10.0  # seconds a replayed finding's target is watched
-SHORT = {"service-died": "Service died", "host-gone": "Host gone", "hang": "Hang"}
+SHORT = {"service-died": "Service Died", "host-gone": "Host Gone", "hang": "Hang"}
 
 # Detail draws a text row in Busy9px, which is wider than the face flipctl.wrap() measures with,
 # so flipctl.wrap() lines can run past the edge. These are Busy9px's advance widths for ASCII
@@ -152,7 +157,13 @@ class Fuzzer:
         self._clear()
         events = self.events = queue.Queue()  # what an earlier campaign left unread is not this one's
         self.plan = plan
-        campaign = self.campaign = Campaign(plan.session, plan.target, probe, out, settings, events.put)
+        if plan.inline:
+            campaign = InlineCampaign(
+                plan.target, plan.ports, plan.inline, probe, out, settings, events.put, plan.session
+            )
+        else:
+            campaign = Campaign(plan.session, plan.target, probe, out, settings, events.put)
+        self.campaign = campaign
 
         def work() -> None:
             try:
@@ -173,8 +184,10 @@ class Fuzzer:
             self.stopping = True
 
     def can_replay(self, number: int) -> bool:
+        """An inline finding isn't replayed here: its packets were part of a live conversation,
+        and the bridge they crossed is gone when the campaign has ended."""
         finding = self.finding(number)
-        return not self.busy and finding is not None and finding["case"] is not None
+        return not (self.busy or self.plan.inline) and finding is not None and finding["case"] is not None
 
     def replay(self, number: int) -> None:
         """Sends a finding's newest case again to the campaign's target, which the warning named,
@@ -300,7 +313,8 @@ class Screens:
             if plan is None:
                 items.append(flipctl.item(fuzzer.plan.name, status=fuzzer.state(), tag="now"))
             else:
-                items.append(flipctl.item(plan.name, status=f"{plan.target.port}/{plan.target.transport}"))
+                status = f"{plan.target.port}/{plan.target.transport}" + (" inline" if plan.inline else "")
+                items.append(flipctl.item(plan.name, status=status))
         if not items:
             items.append(flipctl.item("No plans in campaigns/", dim=True))
         return items + [flipctl.item(error, dim=True) for error in fuzzer.errors]
@@ -319,22 +333,29 @@ class Screens:
                     self.fuzzer.start(plan)
                     self.status.show()
 
-                self.warn(plan.target, start, back=self.plans)
+                self.warn(plan.target, start, back=self.plans, ports=plan.ports if plan.inline else ())
         return True
 
     # Warning: before anything is sent.
 
-    def warn(self, target, then, back) -> None:
-        self.warned = (target, then, back)
+    def warn(self, target, then, back, ports=()) -> None:
+        """Asks before anything is sent to ``target``. ``ports`` are the ones an inline campaign bridges."""
+        self.warned = (target, then, back, ports)
         self.warning.show()
 
     def warning_rows(self) -> list:
-        target = self.warned[0]
-        text = f"This may crash or reset {target}. Only test devices you own or are authorized to test."
+        target, _, _, ports = self.warned
+        if ports:
+            text = (
+                f"This changes live traffic to {target} and may crash or reset it. Only test devices"
+                f" you own or are authorized to test. {' and '.join(ports)} are bridged until it ends."
+            )
+        else:
+            text = f"This may crash or reset {target}. Only test devices you own or are authorized to test."
         return [flipctl.text(line) for line in wrap(text)]
 
     def warning_key(self, key) -> bool:
-        _, then, back = self.warned
+        _, then, back, _ = self.warned
         if key is flipctl.Key.RUN:
             then()
         elif key is flipctl.Key.ESCAPE:
@@ -407,14 +428,13 @@ class Screens:
         if case is None:
             rows.append(flipctl.text("No case reached the target first", dim=True))
         else:
-            sends = fuzzer.plan.session.send_indices
-            rows += [
-                flipctl.pair("Case", f"{case['number']:,}"),
-                flipctl.pair("Message", f"{sends.index(case['index']) + 1} of {len(sends)}"),
-                flipctl.pair("Change", case["operator"]),
-            ]
+            rows.append(flipctl.pair("Case", f"{case['number']:,}"))
+            if "index" in case:  # a replayed session's message; an inline case is a packet on its way
+                sends = fuzzer.plan.session.send_indices
+                rows.append(flipctl.pair("Message", f"{sends.index(case['index']) + 1} of {len(sends)}"))
+            rows.append(flipctl.pair("Change", case["operator"]))
         after = finding.get("after")
-        rows.append(flipctl.pair("Back after", "-" if after is None else f"{after:g} s"))
+        rows.append(flipctl.pair("Back After", "-" if after is None else f"{after:g} s"))
         rows.append(flipctl.pair("Replay", fuzzer.replays.get(finding["number"], "-")))
         error = fuzzer.replay_errors.get(finding["number"])
         if error:

@@ -3,7 +3,9 @@
 The question: can Flipper One sit between two devices on `end0` and `end1`, pass their traffic
 through untouched, and hand only the target's packets to the fuzzer to change? The facts below were
 read in the sources on GitHub, and the designs and the recommendation build on them. Nothing was
-built or run, and nothing was tested on hardware, because I don't have any yet.
+built or run, and nothing was tested on hardware, because I don't have any yet. Section 7 adds the
+prototype of design B, tested on a stock Linux kernel (2026-11-25), and section 8 the campaign
+around it (2026-11-27). `docs/device-test.md` lists what to run on a device.
 
 Repos and commits read:
 
@@ -98,3 +100,119 @@ table family. Keep **C** as the fallback if br_netfilter misbehaves on the hardw
 5. The same listener changing one byte (checksum recomputed): the target receives it changed.
 6. Everything set back afterwards: br_netfilter unloaded, `br0` gone, NetworkManager managing `end0`
    again.
+
+## 7. The prototype, tested in a container (2026-11-25)
+
+Built: `pocketfuzz/nfqueue.py`, the queue protocol over `AF_NETLINK` (standard library only), and
+`pocketfuzz/relay.py` (named `inline.py` until section 8), the helper for design B: bridge, rule,
+the change and the checksum, and the clean-up. It runs as root: `python3 -m pocketfuzz.relay end0
+end1 <address:port> [--udp] [--seed N] [--every N]`, and prints one JSON line per event.
+
+The lab is `tests/test_relay_lab.py`, started by `tests/inline-lab.sh`. Docker Desktop's Linux
+VM runs kernel 6.10.14-linuxkit with everything built in: `BRIDGE`, `BRIDGE_NETFILTER`,
+`NF_TABLES_INET`, `NFT_QUEUE`, `NETFILTER_NETLINK_QUEUE`, and `NF_TABLES_BRIDGE` as well. A
+throwaway container without a network holds three network namespaces joined by veth cables: `pf-a`
+is the device that talks (10.9.0.1), `pf-f` is Flipper One with its ports `end0` and `end1`, and
+`pf-t` is the target (10.9.0.2). The tools are Debian 13's iproute2 6.15, nftables 1.1.3 and
+Python 3.13.
+
+| Check (section 6) | Result |
+|---|---|
+| 3. Two devices talk through the bridge | passes: with `--every 0`, the target gets the bytes unchanged and its echo comes back |
+| 4. Only the target's flow is queued, and the link survives the listener | a flow to another port queues 0 packets, and so does a broadcast to the target's port; after a SIGKILL of the helper, the target's flow passes unchanged (`bypass`) |
+| 5. A changed payload arrives, with the checksum recomputed | TCP and UDP: the target gets exactly the changed bytes the helper reported. With the checksum fix switched off, neither arrives |
+| 6. Everything set back | the table and the bridge are gone, `end0` has no master, the namespace-wide switch is as before, exit code 0 |
+| More: 1 MB over TCP | intact with `--every 0`; with `--every 1`, 725 of 728 segments changed and all accepted (the target's `TcpInCsumErrors` stayed 0) |
+
+What the lab showed:
+
+- nftables 1.1.3 refuses `queue num 0 bypass; } }` on one line. The rule now says
+  `queue flags bypass to 0`, one statement per line.
+- The bridge's own `nf_call_iptables` (or `nf_call_ip6tables`) is enough. The namespace-wide
+  `bridge-nf-call-iptables` stays as it is, so the helper changes nothing for other bridges; the
+  lab sets it to 0. When the helper loads br_netfilter itself, it sets the namespace-wide switches
+  to 0, because loading turns them on.
+- The rule takes unicast only (`meta pkttype host`). Without that, a target written as a subnet
+  broadcast address had its datagram changed for every device on the link.
+- A new bridge loses its very first frame, with or without the helper. Since section 8 the helper
+  says `ready` only once both ports forward, and the first frame arrives.
+- Without `NETLINK_NO_ENOBUFS`, a burst that overflowed the socket left it congested: no packet
+  reached the helper any more, even on a new connection, and all passed unchanged. With it, the
+  packets that don't fit pass (fail-open) and the next ones arrive. The first 1 MB run with the
+  default buffer, before the fix, saw 97 of about 728 packets, probably for the same reason.
+- The queue hands over single segments with a complete checksum, because it is set up without
+  `F_GSO`. Every changed segment carried at most 1,448 bytes.
+- A slow reader of the helper's events holds up the target's traffic: the helper waits to print,
+  and the packets wait in the queue.
+- IPv6 packets with extension headers, IP fragments, and anything other than TCP and UDP pass
+  unchanged. So does VLAN-tagged traffic: inline mode is for untagged links.
+- Like any Linux bridge, it doesn't forward link-local group frames such as 802.1X (EAPOL), so a
+  port that needs 802.1X won't come up through it.
+
+## 8. The inline campaign (2026-11-27)
+
+Built around the helper, which is now called the relay:
+
+- `pocketfuzz/relay.py`, the root side. New: it takes `allow N` on its input (change N more
+  packets, then pass everything) and ends when its input closes, so it never outlives the program
+  that started it. `--address` gives the device an address of its own on the bridge, with a route
+  to the target alone through it, and none to the target's network, which would draw the device's
+  other traffic onto the bridge. It says `ready` only once both ports forward (a port without a
+  link is an error after 10 s), and it first clears what a killed run left behind: the bridge, the
+  rule, and the ports it had taken from NetworkManager, which it notes in a file in `/run`.
+- `pocketfuzz/inline.py`, the campaign. It starts the relay held (through `sudo -n` unless it is
+  root), probes the target every `probe_interval` seconds from the bridge address, and after each
+  good probe allows the relay up to `probe_every` more changes. Before a probe it takes that
+  back, so nothing changes while the target is probed. A confirmed failure becomes a
+  finding with the last changed packets, by the same code as a replaying campaign (`Run` in
+  `pocketfuzz/campaign.py`). While the target is down or the campaign is paused, the relay passes
+  everything unchanged.
+- `python3 -m pocketfuzz inline end0 end1 <address:port> --address <address/prefix>`, plans with
+  `"inline": "<address/prefix>"`, and the app, which lists such a plan as inline, warns that the
+  ports are bridged and shows its findings.
+
+The lab (`tests/inline-lab.sh`) now runs 17 tests: 13 on the relay (`tests/test_relay_lab.py`) and
+4 on the campaign through its command line (`tests/test_inline_lab.py`). In three of those, a peer
+in `pf-a` sends a message to a service in `pf-t` every 50 ms, and the service fails for two seconds
+whenever a message arrives changed; the fourth is Ctrl-C on a quiet link. The lab's two ports are now called `pf-end0` and `pf-end1`, so
+that it can run on a device as well: NetworkManager answers from every namespace, and there it
+would speak for the real `end0` and `end1`. For the same reason the relay now asks NetworkManager
+whether it manages a port before it takes the port from it.
+
+| Check | Result |
+|---|---|
+| The service's port closes (TCP, connect probe) | two findings "service died", each back after about 2 s; fuzzing went on in between |
+| The service stops answering (UDP, session probe) | two findings "hang" |
+| The host's link drops with the port still open (TCP, connect probe) | two findings "host gone" |
+| Each finding's cases | changed copies of the peer's message, and at least one of them is one the service got |
+| The device's own probes | reach the target from the bridge address, by the route through the bridge, and aren't queued or changed |
+| `--hold`, `allow 1` | held, the target gets the bytes unchanged; after `allow 1` one packet is changed, and the next passes again |
+| The relay's input closes | it stops by itself, exit code 0, and everything is set back |
+| A run after a SIGKILL | starts, changes packets, and leaves nothing behind |
+| A port without a link, or one that doesn't exist | `no link on pf-end1` after 10 s, or `ip`'s own complaint; exit code 1, everything set back |
+| Ctrl-C on the command line (with `--every 0`) | "stopped", exit code 0, nothing in the relay's log, everything set back |
+
+The whole test suite also passes on Linux, where the device runs it, on Debian 13 with Python 3.13
+(arm64), the lab tests among them.
+
+What the lab showed this time:
+
+- Probing right after each change misses a device that takes a moment to fail. With the link
+  dropping some milliseconds after the changed message, the first version saw ten failures as
+  healthy, because its probe had come first. The campaign now probes on a fixed interval.
+- A finding's trigger isn't always its last case: more packets are changed between the one that
+  breaks the target and the probe that notices. The relay may change at most `probe_every` (10)
+  packets after a good probe, and never more than a finding keeps (`keep`, 20). So a target that
+  fails before the next probe has its trigger in the finding. One that takes longer to fail can
+  have it further back (`--keep` saves more).
+- A service that reads on after it comes back meets the changed packets that queued up while it
+  was down, and fails again. The lab's services forget what came meanwhile, as a device that
+  restarts does.
+- The command line now prints each event at once. Through a pipe, Python held the lines back until
+  the end.
+- `replay` sends an inline finding's changed payload alone, on a new connection. That reproduces a
+  failure only if the target doesn't need the conversation before it.
+
+Still waiting for the board: items 1 and 2 of section 6 (which kernel boots, loading the modules),
+NetworkManager handing the ports over and back, real Ethernet ports with their offloads, the speed
+on the RK3576, and the app's inline plans on the panel. `docs/device-test.md` has the steps.
